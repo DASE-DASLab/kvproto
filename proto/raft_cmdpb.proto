@@ -7,6 +7,7 @@ import "gogoproto/gogo.proto";
 import "import_sstpb.proto";
 import "kvrpcpb.proto";
 import "metapb.proto";
+import "migration.proto";
 import "raft_serverpb.proto";
 import "rustproto.proto";
 
@@ -260,6 +261,31 @@ message UpdateGcPeerRequest {
   repeated uint64 peer_id = 1;
 }
 
+// ============================================================
+// DTCM / RFM Migration Commands (TiLiM)
+// ============================================================
+
+// BeginRaftFatMode: 进入 Fat Mode，所有 volatile state 写入 Raft
+message BeginRaftFatModeRequest {
+  // 哪些 channel 启用 Fat Mode (空 = 全部)
+  // 局部 Fat Mode 时仅指定不可收敛的 channel
+  repeated migration.StateChannel channels = 1;
+}
+message BeginRaftFatModeResponse {}
+
+// EndRaftFatMode: 退出 Fat Mode，恢复 in-memory 优化
+message EndRaftFatModeRequest {}
+message EndRaftFatModeResponse {}
+
+// WriteFatModeData: Fat Mode 下将 volatile state 写入 Raft log
+message WriteFatModeDataRequest {
+  oneof data {
+    migration.FatModeLockEntry lock_entry = 1;
+    migration.FatModeLockSnapshot lock_snapshot = 2;
+  }
+}
+message WriteFatModeDataResponse {}
+
 enum AdminCmdType {
   InvalidAdmin = 0;
   ChangePeer = 1;
@@ -279,6 +305,10 @@ enum AdminCmdType {
   BatchSwitchWitness = 14;
   // Command that updates RegionLocalState.gc_peers
   UpdateGcPeer = 15;
+  // TiLiM: DTCM / RFM migration commands
+  BeginRaftFatMode = 16;
+  EndRaftFatMode = 17;
+  WriteFatModeData = 18;
 }
 
 message AdminRequest {
@@ -298,6 +328,10 @@ message AdminRequest {
   FinishFlashbackRequest finish_flashback = 14;
   BatchSwitchWitnessRequest switch_witnesses = 15;
   UpdateGcPeerRequest update_gc_peers = 16;
+  // TiLiM: DTCM / RFM migration commands
+  BeginRaftFatModeRequest begin_raft_fat_mode = 17;
+  EndRaftFatModeRequest end_raft_fat_mode = 18;
+  WriteFatModeDataRequest write_fat_mode_data = 19;
 }
 
 message AdminResponse {
@@ -316,6 +350,10 @@ message AdminResponse {
   FinishFlashbackResponse finish_flashback = 13;
   BatchSwitchWitnessResponse switch_witnesses = 14;
   // UpdateGcPeer doesn't need to be responded. Avoid consuming a tag number.
+  // TiLiM: DTCM / RFM migration responses
+  BeginRaftFatModeResponse begin_raft_fat_mode = 15;
+  EndRaftFatModeResponse end_raft_fat_mode = 16;
+  WriteFatModeDataResponse write_fat_mode_data = 17;
 }
 
 // For get the leader of the region.

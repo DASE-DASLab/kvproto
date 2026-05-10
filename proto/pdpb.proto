@@ -4,6 +4,7 @@ package pdpb;
 import "eraftpb.proto";
 import "gogoproto/gogo.proto";
 import "metapb.proto";
+import "migration.proto";
 import "raft_serverpb.proto";
 import "replication_modepb.proto";
 import "rustproto.proto";
@@ -571,6 +572,8 @@ message RegionHeartbeatRequest {
 
   // BucketMeta is the bucket version and keys of this region if TiKV enabled the bucket feature
   metapb.BucketMeta bucket_meta = 20;
+  // TiLiM: DTCM migration status reporting
+  migration.MigrationStatus migration_status = 22;
 }
 
 message ChangePeer {
@@ -617,6 +620,14 @@ message ChangeSplit {
   bool auto_split_enabled = 1;
 }
 
+// TiLiM: DTCM live migration command from PD to TiKV
+message MigrateRegion {
+  uint64 source_store_id = 1;
+  uint64 target_store_id = 2;
+  metapb.Peer target_peer = 3;      // D 端的 peer (PD 预分配)
+  migration.MigrationPhase phase = 4; // PD 指示的迁移阶段
+}
+
 message RegionHeartbeatResponse {
   ResponseHeader header = 1;
 
@@ -654,6 +665,8 @@ message RegionHeartbeatResponse {
   ChangePeerV2 change_peer_v2 = 9;
   BatchSwitchWitness switch_witnesses = 10;
   ChangeSplit change_split = 11;
+  // TiLiM: DTCM live migration instruction
+  MigrateRegion migrate_region = 12;
 }
 
 message AskSplitRequest {

@@ -1,0 +1,227 @@
+syntax = "proto3";
+package migration;
+
+import "gogoproto/gogo.proto";
+import "rustproto.proto";
+import "metapb.proto";
+import "kvrpcpb.proto";
+
+option (gogoproto.marshaler_all) = true;
+option (gogoproto.sizer_all) = true;
+option (gogoproto.unmarshaler_all) = true;
+option (rustproto.lite_runtime_all) = true;
+
+// ============================================================
+// State Track: DTCM 的核心传输通道
+// ============================================================
+
+// StateChannel 标识 volatile state 的来源通道
+enum StateChannel {
+    CHANNEL_UNKNOWN = 0;
+    CHANNEL_PESSIMISTIC_LOCK = 1;   // PeerPessimisticLocks
+    CHANNEL_LOCK_TABLE = 2;         // ConcurrencyManager lock_table
+    CHANNEL_RESOLVER = 3;           // Resolver tracked_locks
+}
+
+// StateEvent 标识 volatile state 事件类型
+enum StateEvent {
+    EVENT_UNKNOWN = 0;
+    // Pessimistic lock events
+    EVENT_LOCK_ACQUIRE = 1;
+    EVENT_LOCK_RELEASE = 2;
+    // ConcurrencyManager lock_table events
+    EVENT_LOCK_TABLE_ADD = 3;
+    EVENT_LOCK_TABLE_REMOVE = 4;
+    // Resolver events
+    EVENT_RESOLVER_TRACK = 5;
+    EVENT_RESOLVER_UNTRACK = 6;
+}
+
+// StateEntry: State Track 上传输的单个 volatile state 变更事件
+//
+// seq:   State Track FIFO 序列号，全局递增
+// fence: visibility fence = target 安全解释此事件所需的最小 Raft applied_index
+//
+// D 端 replay 规则: 按 seq FIFO 顺序 apply, 且 e.fence <= raft_applied 时才放行
+message StateEntry {
+    uint64 seq = 1;
+    uint64 fence = 2;
+    StateChannel channel = 3;
+    StateEvent event = 4;
+    uint64 region_id = 5;
+    bytes key = 6;
+    bytes primary_lock = 7;
+    uint64 start_ts = 8;
+    uint64 for_update_ts = 9;
+    uint64 lock_version = 10;    // for resolver track/untrack
+    uint64 commit_ts = 11;       // for release by commit
+    kvrpcpb.Op lock_type = 12;   // Put/Delete/Lock/Pessimistic
+    uint64 lock_ttl = 13;
+    bytes value = 14;            // lock value if needed
+    uint64 min_commit_ts = 15;   // for async commit lock_table
+}
+
+// ============================================================
+// Barrier: 一致切面构造
+// ============================================================
+
+// BarrierPair: 二维 barrier b = (I_b, q_b)
+//
+// I_b = 源在产生 barrier 时的 Raft applied_index
+// q_b = 源在产生 barrier 时 State Track 上的最大 seq
+message BarrierPair {
+    uint64 applied_index = 1;
+    uint64 max_seq = 2;
+}
+
+// PessimisticLockEntry: coupled snapshot 中的单个悲观锁
+message PessimisticLockEntry {
+    bytes key = 1;
+    uint64 start_ts = 2;
+    uint64 for_update_ts = 3;
+    bytes primary_lock = 4;
+    kvrpcpb.Op lock_type = 5;
+    uint64 lock_ttl = 6;
+    uint64 min_commit_ts = 7;
+    bytes value = 8;
+    bool is_pipelined = 9;
+}
+
+// LockTableEntry: coupled snapshot 中的单个 lock_table 条目
+message LockTableEntry {
+    bytes key = 1;
+    uint64 start_ts = 2;
+    bytes primary_lock = 3;
+    uint64 min_commit_ts = 4;
+}
+
+// ResolverTrackedLock: coupled snapshot 中 resolver 跟踪的单个锁
+message ResolverTrackedLock {
+    uint64 start_ts = 1;
+    repeated bytes keys = 2;
+}
+
+// CoupledSnapshot: 所有耦合通道的原子快照
+// 满足定理 4 (Coupled Channel Atomicity) 要求
+message CoupledSnapshot {
+    repeated PessimisticLockEntry pessimistic_locks = 1;
+    repeated LockTableEntry lock_table_entries = 2;
+    repeated ResolverTrackedLock resolver_tracked_locks = 3;
+    uint64 max_ts = 4;
+    uint64 resolved_ts = 5;   // 保守下界，仅用于 sanity check
+}
+
+// SnapshotBarrier: Phase 3a 的 replace 语义 barrier
+//
+// D install 后丢弃此前 State Track 重建的 volatile state,
+// 以 coupled_snapshot 为准, last_applied_seq = barrier.max_seq
+message SnapshotBarrier {
+    BarrierPair barrier = 1;
+    CoupledSnapshot coupled_snapshot = 2;
+    uint64 region_id = 3;
+}
+
+// HandoffBarrier: Phase 3b seal barrier (replace semantics).
+//
+// final_snapshot is a FULL coupled snapshot captured at handoff time, NOT an
+// incremental diff. D installs it with replace semantics after replaying
+// State Track entries (q_s, q_h]. The full snapshot automatically corrects
+// any partial replay errors from Phase 2.
+message HandoffBarrier {
+    BarrierPair barrier = 1;
+    CoupledSnapshot final_snapshot = 2;
+    uint64 region_id = 3;
+}
+
+// ============================================================
+// State Track 控制消息
+// ============================================================
+
+// StateTrackAck: D 定期发送给 S, 确认已 apply 的最大 seq
+message StateTrackAck {
+    uint64 last_applied_seq = 1;
+    uint64 region_id = 2;
+}
+
+// ResumeStateTrack: 断连后 D 请求 S 从指定 seq 重传
+message ResumeStateTrack {
+    uint64 resume_from_seq = 1;
+    uint64 region_id = 2;
+}
+
+// StateTrackMessage: State Track gRPC stream 上的统一消息容器
+message StateTrackMessage {
+    uint64 region_id = 1;
+    oneof payload {
+        StateEntry entry = 2;
+        SnapshotBarrier snapshot_barrier = 3;
+        HandoffBarrier handoff_barrier = 4;
+        StateTrackAck ack = 5;
+        ResumeStateTrack resume = 6;
+    }
+}
+
+// ============================================================
+// Raft Fat Mode (RFM): DTCM 的退化 fallback
+// ============================================================
+
+// DEPRECATED: FatModeLockEntry is no longer used. RFM uses standard CF_LOCK
+// Raft writes for individual locks (CLAUDE.md §R.3). Only FatModeLockSnapshot
+// is used for the one-time snapshot of pre-existing in-memory locks at mode
+// switch. This message is retained for proto wire-format compatibility.
+message FatModeLockEntry {
+    StateEvent event = 1;
+    bytes key = 2;
+    uint64 start_ts = 3;
+    uint64 for_update_ts = 4;
+    bytes primary_lock = 5;
+    kvrpcpb.Op lock_type = 6;
+    uint64 lock_ttl = 7;
+    uint64 min_commit_ts = 8;
+    bytes value = 9;
+    uint64 commit_ts = 10;
+}
+
+// FatModeLockSnapshot: 进入 Fat Mode 时的原子快照
+// 一个 Raft entry 包含所有耦合通道 (pessimistic locks + max_ts + resolver state)
+message FatModeLockSnapshot {
+    CoupledSnapshot snapshot = 1;
+}
+
+// ============================================================
+// Migration gRPC Service
+// ============================================================
+
+service Migration {
+    // State Track: S → D bidirectional stream
+    // S 发送 StateEntry / SnapshotBarrier / HandoffBarrier
+    // D 发送 StateTrackAck / ResumeStateTrack
+    rpc StateTrackStream(stream StateTrackMessage) returns (stream StateTrackMessage);
+}
+
+// ============================================================
+// Migration Status Reporting (used in heartbeat)
+// ============================================================
+
+enum MigrationPhase {
+    MIGRATION_IDLE = 0;
+    MIGRATION_TRACK_SETUP = 1;
+    MIGRATION_PARALLEL_CATCHUP = 2;
+    MIGRATION_SNAPSHOT_BARRIER = 3;
+    MIGRATION_HANDOFF_BARRIER = 4;
+    MIGRATION_TEARDOWN = 5;
+    MIGRATION_COMPLETED = 6;
+    MIGRATION_FAILED = 7;
+}
+
+message MigrationStatus {
+    uint64 region_id = 1;
+    MigrationPhase phase = 2;
+    uint64 source_store_id = 3;
+    uint64 target_store_id = 4;
+    uint64 state_track_backlog = 5;    // D 报告的 State Track 积压量
+    double rho = 6;                     // 当前负载比 lambda*s/B
+    bool fat_mode_active = 7;          // 是否启用了 Fat Mode fallback
+    uint64 raft_applied_index = 8;     // D 的 Raft applied_index
+    uint64 last_applied_seq = 9;       // D 的 State Track last_applied_seq
+}

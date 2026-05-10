@@ -188,6 +188,8 @@ enum PeerState {
   // so that when the service restarts before applying snapshot, we can
   // actively request snapshot when initializing this peer.
   Unavailable = 4;
+  // TiLiM: Region is being migrated via DTCM/RFM
+  Migrating = 5;
 }
 
 message MergeState {
@@ -270,6 +272,10 @@ enum ExtraMessageType {
   // Used in transfer leader process for follower to inform leader the completes
   // of the region cache
   MsgPreLoadRegionResponse = 18;
+  // TiLiM: DTCM migration messages between peers
+  MsgMigrationSetup = 19;        // S → D: 请求建立 State Track
+  MsgMigrationSetupResponse = 20; // D → S: State Track 建立完成
+  MsgMigrationReady = 21;         // D → S: 积压低于阈值，可 HandoffBarrier
 }
 
 message FlushMemtable {
